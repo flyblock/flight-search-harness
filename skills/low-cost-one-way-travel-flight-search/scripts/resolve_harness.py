@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
-HARNESS_VERSION = "3.14.0"
+HARNESS_VERSION = "3.15.0"
 PRODUCT_ID = "one_way"
 
 

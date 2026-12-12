@@ -29,6 +29,17 @@ def _has_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def resolve_market(raw: Any, offer: dict, query_scope: dict) -> dict:
+    """Prefer the observed sales market. A requested market is only a fallback."""
+    data = raw if isinstance(raw, dict) else {}
+    for basis, fields in (("offer", offer), ("source", data.get("source")), ("observation", data),
+                          ("scope", data.get("scope")), ("query.scope", query_scope)):
+        market = fields.get("market") if isinstance(fields, dict) else None
+        if _has_text(market):
+            return {"market": market.strip(), "market_source": basis}
+    return {"market": None, "market_source": None}
+
+
 def _issue(issues: list[str], field: str, detail: str, *, missing: bool = False) -> None:
     issues.append(f"{'missing' if missing else 'invalid'}: {field}: {detail}")
 

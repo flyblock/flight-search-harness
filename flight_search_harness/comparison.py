@@ -15,6 +15,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .findings import resolve_market
+
 
 def candidate_id(offer_refs: list[dict[str, str]]) -> str:
     refs = sorted(
@@ -39,13 +41,15 @@ def _variant_key(observation: dict, offer: dict, *, include_seller: bool = True)
     identity = {"movements": movements, "fare": fare}
     if include_seller:
         identity["seller"] = offer.get("seller", observation.get("source", {}).get("seller"))
+        identity["market"] = (offer.get("market") or "").casefold()
+        identity["currency"] = offer["price"]["currency"]
     return json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def _same_price_key(observation: dict, offer: dict) -> str:
     """Identify re-views of one seller's offer whose descriptive text was worded differently.
 
-    Same movements, seller, structured fare fields and price: a newer look replaces an older
+    Same movements, seller, market, structured fare fields and price: a newer look replaces an older
     one even if baggage or rule descriptions changed. No cheaper option can be hidden this way.
     """
     identity = json.loads(_variant_key(observation, offer))
@@ -428,6 +432,7 @@ def _evaluate(refs: list[dict], identifier: str, records: dict, request: dict,
         raw_observation = observation.get("raw")
         raw_observation = raw_observation if isinstance(raw_observation, dict) else {}
         prices.append({"observation_id": observation["observation_id"], "offer_id": offer["offer_id"],
+                       **({"market": offer["market"], "market_source": offer["market_source"]} if offer.get("market") else {}),
                        "seller": offer.get("seller", observation.get("source", {}).get("seller")),
                        "price": copy.deepcopy(offer.get("price")), "price_scope": offer.get("price_scope"),
                        "booking_url": offer.get("booking_url", observation.get("source", {}).get("page_url")),
@@ -995,11 +1000,14 @@ def evaluate_session(state: dict, *, evaluation_at: str, request_revision: int |
     signals = []
     candidates = {}
     latest = {}
+    scopes = {q["query_id"]: q["query"]["scope"] for q in state.get("queries", [])}
     for observation in state.get("observations", []):
         admitted_count = 0
         for offer in observation.get("offers", []):
             if offer.get("admission", observation.get("admission", {})).get("status") != "admitted":
                 continue
+            scope = scopes.get(observation.get("query_id"), {})
+            offer = {**offer, **resolve_market(observation.get("raw"), offer, scope)}
             ref = {"observation_id": observation["observation_id"], "offer_id": offer["offer_id"]}
             records[(ref["observation_id"], ref["offer_id"])] = (observation, offer)
             captured = _capture_time(observation)

@@ -30,6 +30,9 @@ What was seen at a source at one time. A *quote* has movements and payable offer
 **Offer**:
 One payable price for specific movements from a seller, with its scope, verification stage and terms.
 
+**Sales market**:
+The country or region under whose sales conditions a seller offers a fare. It can differ from the interface language, the departure country and the currency shown.
+
 **Movement**:
 One flight, train, bus or other leg with its places and offset-aware times.
 

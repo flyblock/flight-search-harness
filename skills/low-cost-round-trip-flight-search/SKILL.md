@@ -17,6 +17,7 @@ Goal: find the cheapest bookable return journey that fits the user's request (or
 5. `deliver`, then answer as in workflow §6.
 
 Round-trip specifics:
+- When individual date pairs are costly to check, optionally sample a cross. Hold one return date fixed while varying departures, then hold one departure fixed while varying returns. Keep source, market, currency, airports, travelers and fare conditions constant. From a shared pair `(a,b)`, use `P(i,b) + P(a,j) - P(a,b)` only to choose which allowed pair `(i,j)` to check next. Joint fares can differ sharply from this estimate. Record only observed prices. Read a full grid directly when available.
 - One seller's joint outbound-and-return price is one Offer covering all its flights; never split it into invented one-way prices.
 - Stay nights count from destination arrival date to return departure date (local). Long-haul arrivals are often the next day, so a source's "7-day trip" (departure to return) can be only 6 nights: pick calendar lengths with that in mind. A return departure date says nothing about arrival time back home.
 - For recurring presence rules ("must be in the city on Mondays"), translate into concrete `presence_intervals` for this search horizon.

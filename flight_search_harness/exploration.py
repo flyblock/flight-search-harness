@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from decimal import Decimal
 from typing import Any
 
@@ -50,13 +51,6 @@ def _whole_scope(scope: dict, request: dict, projection: dict) -> bool:
     return bool(endpoints and outbound and (returning if shape == "round_trip" else not returning))
 
 
-def _covers(actual: dict, wanted: dict) -> bool:
-    keys = [k for k in ("origin_airports", "destination_airports", "outbound_date", "return_date", "adult_count", "outbound_date_window", "return_date_window", "trip_length_nights") if wanted.get(k) is not None]
-    return ("origin_airports" in keys and "destination_airports" in keys and any(k.startswith("outbound_date") for k in keys)
-            and all((sorted(wanted[k]) == sorted(actual.get(k, [])) if isinstance(wanted[k], list) and all(isinstance(v, str) for v in wanted[k]) and isinstance(actual.get(k), list)
-                     else wanted[k] == actual.get(k)) for k in keys))
-
-
 def _price_leads(projection: dict, observations: dict) -> list[tuple]:
     leads = []
     for s in projection["signals"]:
@@ -72,26 +66,100 @@ def _price_leads(projection: dict, observations: dict) -> list[tuple]:
 
 
 def _pending_leads(state: dict, projection: dict, observations: dict, request: dict) -> list[tuple]:
-    """Reuse follow-up closure for both fare and positioning budget nudges."""
-    followed = {identifier for q in state["queries"] if q["status"] in {"completed", "no_result", "unsupported", "failed"}
+    """Matching dates alone cannot establish that the same fare was checked."""
+    followed = {identifier for q in state["queries"] if q["status"] in {"completed", "no_result"}
                 for identifier in (q["query"].get("follows_up") if isinstance(q["query"].get("follows_up"), list) else [])
                 if isinstance(identifier, str) and identifier in observations}
-    candidates = [*projection["entries"], *projection["alternatives"], *projection.get("components", []), *projection["superseded"]]
-    used = {e["candidate_id"] for e in candidates} | {r["observation_id"] for e in candidates for r in e["offer_refs"]}
     refs = lambda e: {(r["observation_id"], r["offer_id"]) for r in e["offer_refs"]}
     completed = {e["candidate_id"] for e in projection["alternatives"] if any(refs(e) <= refs(whole) for whole in projection["entries"])}
-    complete = [(_scope(e, observations), max(observations[r["observation_id"]]["received_at"] for r in e["offer_refs"])) for e in candidates if e.get("journey_complete", True)]
     pending = []
     for item in _price_leads(projection, observations):
-        identifier, price, scope, recorded = item
-        if identifier in followed or identifier in completed or (identifier in observations and identifier in used) or not _whole_scope(scope, request, projection) or any(instant > recorded and _covers(actual, scope) for actual, instant in complete):
+        identifier, _, scope, _ = item
+        if identifier in followed or identifier in completed or not _whole_scope(scope, request, projection):
             continue
-        own_query = observations.get(identifier, {}).get("query_id")
-        if any(q["query_id"] != own_query and q["status"] == "completed" and q.get("finished_at", "") > recorded
-               and _covers(q["query"]["scope"], scope) for q in state["queries"]):
+        raw = observations.get(identifier, {}).get("raw", {})
+        if (scope.get("adult_count", request["intent"]["adult_count"]) != request["intent"]["adult_count"]
+                or scope.get("journey_shape", request["journey_shape"]) != request["journey_shape"]
+                or raw.get("price_scope", scope.get("price_scope", "party_total")) != "party_total"
+                or raw.get("evidence_status") in ("ai_proposed", "rejected", "no_result")):
             continue
         pending.append(item)
     return pending
+
+
+def lead_key(identifier: str, scope: dict) -> str:
+    """Diversify date and route suggestions without merging ledger records."""
+    if not all(scope.get(k) for k in ("origin_airports", "destination_airports", "outbound_date")):
+        return identifier
+    fields = ("origin_airports", "destination_airports", "outbound_date", "return_date", "trip_length_nights",
+              "return_origin", "return_airport", "return_airports", "departure", "arrival", "flight_numbers",
+              "departure_time", "arrival_time", "return_date_window")
+    return json.dumps([scope.get(k) for k in fields], sort_keys=True)
+
+
+def priority_signals(state: dict, projection: dict, observations: dict) -> list[tuple]:
+    """Select a few distinct journey leads by observed price, before unknown extras."""
+    request = state["requests"][-1]["request"]
+    intent = request["intent"]
+    leads = []
+    for identifier, price, scope, _ in _pending_leads(state, projection, observations, request):
+        if identifier in observations:
+            value = _convert(price, intent["base_currency"], intent)
+            if value is not None:
+                leads.append((value, identifier, scope))
+    selected = {}
+    for lead in sorted(reversed(leads), key=lambda item: item[0]):
+        selected.setdefault(lead_key(lead[1], lead[2]), lead)
+        if len(selected) == 3:
+            break
+    return list(selected.values())
+
+
+def _source_hints(queries: dict, observations: dict, projection: dict) -> list[str]:
+    """Count providers with price evidence, independent of how many sellers they list."""
+    providers, calendars, listings = set(), set(), set()
+    grouped, seen = set(), set()
+    endpoints = {e["offer_refs"][0]["observation_id"]: _scope(e, observations)
+                 for e in [*projection["entries"], *projection["alternatives"]] if len(e["offer_refs"]) == 1}
+    for observation in observations.values():
+        raw = observation["raw"]
+        query = queries.get(observation.get("query_id"), {})
+        if (not isinstance(raw, dict) or query.get("status") in ("failed", "unsupported")
+                or raw.get("evidence_status") in ("ai_proposed", "rejected", "no_result")):
+            continue
+        quoted = any(p["admission"]["status"] == "admitted" for p in observation["offers"])
+        if not quoted and (observation["admission"]["status"] != "signal" or not raw.get("observed_price")):
+            continue
+        provider = str(observation["source"].get("provider", "")).strip().casefold()
+        if not provider:
+            continue
+        providers.add(provider)
+        scope = query.get("query", {}).get("scope", {})
+        actual = raw.get("scope") if isinstance(raw.get("scope"), dict) else {}
+        page = actual.get("page_type") or scope.get("page_type") or scope.get("source_page_type")
+        # Older scopes used view, method or fare_conditions for the page description.
+        page = str(page or scope.get("view") or scope.get("method") or scope.get("fare_conditions", "")).casefold().replace("_", " ")
+        if "calendar" in page or "date grid" in page or page == "grid":
+            calendars.add(provider)
+        elif quoted or "list" in page or "detail" in page:
+            listings.add(provider)
+        for side in ("origin_airports", "destination_airports"):
+            airports = scope.get(side)
+            if isinstance(airports, list) and len(airports) > 1:
+                grouped.update((provider, side, a) for a in airports if isinstance(a, str))
+            for values in (airports, actual.get(side)):
+                if isinstance(values, list) and len(values) == 1 and isinstance(values[0], str):
+                    seen.add((provider, side, values[0]))
+            seen.update((provider, side, a) for a in endpoints.get(observation["observation_id"], {}).get(side, []))
+    hints = []
+    if calendars - listings:
+        hints.append("Check a representative calendar date in the full results list. Compare filters and record any discrepancy.")
+    if len(providers) == 1:
+        hints.append("Cross-check an independent source. Only one provider has usable price coverage.")
+    if grouped - seen:
+        provider, _, airport = min(grouped - seen)
+        hints.append(f"If grouped results look incomplete, spot-check {airport} separately on {provider}.")
+    return hints
 
 
 def _lead_access(identifier: str, scope: dict, projection: dict, request: dict) -> list[tuple]:
@@ -147,7 +215,8 @@ def _cheaper_leads(state: dict, projection: dict, observations: dict, request: d
             continue
         value = _convert(price, intent["base_currency"], intent)
         access = _lead_access(identifier, scope, projection, request)
-        gateways = frozenset((side, gateway) for side, gateway, _, _, _ in access)
+        coverage = {(side, gateway) for side, gateway, _, _, _ in access}
+        coverage.add(("journey", lead_key(identifier, scope)))
         if value is not None and value < best and access:
             extra = sum((cost for _, _, _, cost, _ in access if cost is not None), Decimal(0))
             total = value + extra
@@ -163,17 +232,17 @@ def _cheaper_leads(state: dict, projection: dict, observations: dict, request: d
                 continue  # Known access already removes the advantage; nothing to act on.
             else:
                 line = f"Via {labels}: fare {value:.2f} + {access_text} = {total:.2f} {intent['base_currency']} < best {best:.2f}; price screen only [{identifier}]."
-            actions.append((total, line, gateways))
+            actions.append((total, line, coverage))
         elif value is not None and value < best:
-            actions.append((value, f"Follow lead {identifier}: observed {value:.2f} {intent['base_currency']} < best {best:.2f}; verify total/scope.", gateways))
-        elif value is None and _number(price.get("amount")) is not None and 0 <= _number(price["amount"]) < best and isinstance(price.get("currency"), str):
+            actions.append((value, f"Follow lead {identifier}: observed {value:.2f} {intent['base_currency']} < best {best:.2f}; verify total/scope.", coverage))
+        elif value is None and _number(price.get("amount")) is not None and _number(price["amount"]) >= 0 and isinstance(price.get("currency"), str):
             unconverted.append(f"Lead {identifier}: FX to {intent['base_currency']} unknown; cheapness unjudged.")
     lines, seen = [], set()
-    for _, line, gateways in sorted(actions):
-        if gateways & seen:
+    for _, line, coverage in sorted(actions):
+        if coverage & seen:
             continue
         lines.append(line)
-        seen.update(gateways)
+        seen.update(coverage)
     return list(dict.fromkeys(lines))[:3] + list(dict.fromkeys(unconverted))[:1]
 
 
@@ -620,6 +689,11 @@ def research_feedback(state: dict[str, Any], projection: dict[str, Any] | None =
     gaps, actions = [], []
     if not best:
         actions.append("No eligible baseline; inspect candidate_issues for failed checks." if candidate_issues else "Find and record a usable dated journey to establish a comparison baseline.")
+        for value, identifier, scope in priority_signals(state, projection, observations):
+            destination = "return_airports" if request["journey_shape"] == "random_loop" else "destination_airports"
+            route = "/".join(scope["origin_airports"]) + ">" + "/".join(scope[destination])
+            dates = " ".join(str(scope[k]) for k in ("outbound_date", "return_date") if scope.get(k)) or "flexible dates"
+            actions.append(f"Check lead {identifier} ({route} {dates}) at {value:.2f} {request['intent']['base_currency']}. Verify scope and extra costs.")
     else:
         if candidate_issues and not budget_lines:
             actions.append("Inspect failed checks for the newly saved candidates.")
@@ -627,6 +701,7 @@ def research_feedback(state: dict[str, Any], projection: dict[str, Any] | None =
         actions.extend(budget_lines)
         if not current_challenges:
             actions.append("Challenge the current best: record a purpose=challenge query (other dates, airports, sellers or ticket structures).")
+    actions.extend(_source_hints(queries, observations, projection))
     actions.extend(_loop_efficiency_hint(projection, request))
     review_lines = []
     for side in required:
@@ -643,10 +718,6 @@ def research_feedback(state: dict[str, Any], projection: dict[str, Any] | None =
     actions.extend(line for _, line in sorted(gateway_actions))
     actions.extend(review_lines)
     actions.extend(_structure_hint(state, projection, request))
-    sources = {(str(o["source"].get("provider", "")).strip().casefold(), str(p.get("seller", "")).strip().casefold())
-               for o in observations.values() for p in o["offers"] if p["admission"]["status"] == "admitted"}
-    if len(sources) == 1:
-        actions.append("Cross-check another source; all complete offers use one source.")
     for side in missing_sides:
         gaps.append({"kind": "airport_discovery", "side": side, "reason": "External discovery of reachable gateways has not been evidenced for this request version."})
     if best and not current_challenges:

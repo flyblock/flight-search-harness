@@ -12,7 +12,7 @@ python -B <launcher_ref> --runs-root <runs_root_ref> <command> ...
 |---|---|
 | `clock` | UTC time for `captured_at`. No Run needed. |
 | `start --request <file> [--run-id <id>]` | New Run from a Request. |
-| `record --run-id <id> --input <file>` | Save a query with its observations and outcome (main command). |
+| `record --run-id <id> --input <file or ->` | Save one record or an array of records. Use `-` for UTF-8 JSON on stdin. |
 | `query --run-id <id> --query <file> [--retry-reason <text>]` | Optional pre-check before a lookup: finds an earlier identical query and enforces user search limits. |
 | `combine --run-id <id> --input <file>` | Propose separately bought saved Offers as one journey. |
 | `assess --run-id <id> --input <file>` | Judge a named `additional_requirement` for a candidate. |
@@ -69,18 +69,20 @@ A normal `record` input (templates: `record_quote_template_ref`, `record_signal_
   "query": {"source": {"provider": "..."},
             "scope": {"origin_airports": ["FRA"], "destination_airports": ["HKG"],
                       "outbound_date": "2026-11-16", "return_date": "2026-11-30",
-                      "adult_count": 1, "fare_conditions": "economy, DE market"}},
+                      "adult_count": 1, "fare_conditions": "economy",
+                      "page_type": "list", "market": "DE", "display_currency": "EUR"}},
   "observations": [ ... ],
   "query_result": {"status": "completed", "reason": "exact date pair searched"}
 }
 ```
 
-- Record what you actually searched: provider, airports, dates or date window, travelers, filters, market. `scope` is free-form; for a calendar or flexible-date scan use e.g. `"outbound_date_window": {"start", "end"}` and `"trip_length_days": 8` (say whether the source counts days or nights). One wide search does not stand in for narrower ones you ran later.
-- `query_result.status`: `completed`, `no_result` (needs the source text showing it), `unsupported`, `failed`. A failure means that method failed, not that no flights exist; try another source or approach.
+- Record the actual scope of each search. Include the provider, airports, dates or window, travelers and filters. Optional `query.scope.page_type` examples include `calendar`, `date_grid`, `list` and `detail`. For flexible dates use `outbound_date_window` with `start` and `end`, and state whether the source counts days or nights. Give each signal its own observed scope, especially when a grouped search returned only one airport or date.
+- Use `completed`, `no_result` (with the source text showing it), `unsupported` or `failed`. If a site requires human verification, record `failed` with the reason and switch sources.
 - Save every useful price immediately, including higher prices and partly checked itineraries. Do not wait for the cheapest or a complete itinerary.
 - Same source + scope again is reported as a duplicate. For a deliberate refresh add `retry_reason`.
 - An observation found without a planned query may be recorded without `query` (then omit `query_result` too).
 - Several observations from one page view (one calendar, one result list) go in one `record` call.
+- For several searches, pass a nonempty JSON array of ordinary records. Keep each Query, outcome and capture time separate. The harness saves the batch once in order and returns `records` in the same order with one `research_feedback`. A malformed record envelope aborts the batch. Check each receipt for query errors and saved observations.
 - Record as you go and keep only the facts you need from a page (prices, flights, times, terms). Holding whole pages in your context instead of saving them costs many tokens and loses findings if the session is interrupted.
 
 **Quote vs signal.** `kind: "quote"` has `movements` (each flight with airports, offset-aware departure/arrival, `flight_identity`) and `offers` (price as `party_total` in the original currency, seller, `verification_stage`). `kind: "signal"` keeps a visible price that lacks itinerary detail (`observed_price`, `scope`, `missing_facts`, empty movements/offers). A signal is a lead, never a bookable runner-up.
@@ -89,16 +91,31 @@ A normal `record` input (templates: `record_quote_template_ref`, `record_signal_
 
 **Links and screenshots** are optional. Keep a full URL if you have one; a missing, long or expired link never invalidates a price.
 
+**Batch example.** With an active Run, Python can send existing record objects directly. Use one object for a single search.
+
+```python
+import json, subprocess, sys
+
+def record(launcher, runs_root, run_id, records):
+    command = [sys.executable, "-B", launcher, "--runs-root", runs_root,
+               "record", "--run-id", run_id, "--input", "-"]
+    return json.loads(subprocess.check_output(command, input=json.dumps(records).encode()))
+```
+
 ## 3. Explore beyond the obvious (this is the point)
 
 A first bookable fare is a baseline to beat, not a reason to stop. After every `record`, read `research_feedback.next_actions`; they name concrete gaps.
 
+- **Check coverage.** Sample a promising calendar date in the full results list. Compare an independent provider even when one list contains multiple sellers. If a grouped search omits an endpoint, try it alone. Check restrictive filters against a broader list, including partner-operated flights. Record discrepancies and unresolved gaps.
+- **Separate date discovery from price confirmation.** Use broad coverage to shortlist distinct dates or itineraries. Check a few close contenders with the seller and sample nearby dates when useful. Verify the flights, party total, taxes, baggage and terms at selection. Keep the other candidates and recompare after any price change.
+- **Compare sales markets selectively.** When the seller supports it, try one other accessible market on a leading or close fare in the same currency. Check which market actually loaded and whether the traveler can buy there. If worthwhile, try another settlement currency on a promising market. Include payment restrictions and known fees. Stop when further checks are unlikely to change the choice.
+- **Record market and currency separately.** Put the requested `market` and `display_currency` in `query.scope` since URL parameters alone do not distinguish queries. Use stable market codes such as `DE`. Record the effective market on the Offer or its `source`, and the actual currency in `price.currency` or `observed_price.currency`. Omit unknowns. Reuse attributed `intent.fx_rates` within the Run or add them with `revise`. Leave unconverted prices unranked.
+- **Refresh the same fare.** For the same seller, market, original currency, itinerary and fare terms, a later reliable capture replaces the earlier snapshot even if the price rose. The Offer's market takes precedence over the Observation's, then the Query supplies a fallback. Full `prices` and compact `tickets` identify the basis in `market_source` when available. Unspecified markets refresh each other separately. Eligible purchase options for the same journey and fare appear together in `seller_variants`.
 - **Challenge the current best.** Add `"purpose": "challenge", "reason": "..."` to the query (template: `query_challenge_template_ref`). Try neighbouring dates, other airports, other sellers, other ticket structures. A winner becomes rank 1; the beaten fare stays as a runner-up automatically. Do not search only to fill ranks.
 - **Look past borders.** For a city or region side, discover airports from external sources, not memory: core city, nearby cities, surface-connected airports, cross-border airports (Frankfurt → Luxembourg, Brussels, Zurich, Strasbourg; New York → Philadelphia; Hong Kong ↔ Shenzhen, Guangzhou, Macau), secondary/low-cost airports, and hubs reachable by a cheap positioning flight or train. A border alone is never a reason to exclude. Record them with `"purpose": "airport_discovery"` (template: `record_airport_discovery_template_ref`). In `gateway_discovery` list the `reviewed_categories` you actually checked (`core_city`, `nearby_city`, `surface_connected`, `cross_border`, `secondary_or_low_cost`, `hub_positioning`); per airport give a `decision` (`investigate`/`defer`/`exclude`) with a reason and `access: {status: unknown/plausible/verified/infeasible, minutes?, cost?: {amount, currency}, basis?: observed/estimated}`. The feedback then names unreviewed categories and, per airport, the fare that would beat the current best after access cost ("Via LUX: fares < …"). Access to a discovered airport is part of its ranking cost (one direction per `access.cost`; a round trip counts both ways; a priced positioning leg in a `combine` counts as observed). An estimate is fine to start (`basis: estimated`); check the real price only when it could change the winner. Unknown access cost is unknown, not zero: such an option is shown but not ranked above known ones.
 - **Try other ticket structures** the user allows: separate tickets via a hub (`combine`), open-jaw (different airports per direction), positioning flights. Mark such a challenge query with `scope.ticketing_structure`: `separate_purchases`, `open_jaw` or `hub_positioning`. A joint ticket is one indivisible Offer.
 - **Search from both ends and meet in the middle.** Prices break at borders and between markets: international fares into a country are often far above its domestic fares, and low-cost carriers serve hubs just outside it. So look for (a) the cheapest places to fly *from* the origin to anywhere (explore/"anywhere" searches), and (b) the cheapest places to fly *into* the destination from (often domestic or regional hubs), then for a cheap connection between them by air, rail, bus or ferry. Examples of the pattern: Frankfurt → Almaty (low-cost) → bus across the Khorgos border → train to Urumqi → domestic flight to Hong Kong; Europe → Bangkok or Hanoi → overland or regional flight into southern China; a long-haul into Seoul or Tokyo plus a regional hop. Record each priced piece (including bus/train legs, as quotes with `mode: "bus"`/`"rail"`) even if it is not a full journey: the feedback turns pieces into budgets ("Connect ALA→URC for < 840 CNY", "Positioning Frankfurt⇄MXP must cost < 169 CNY"). When the pieces add up, `combine` them. Check connection times, visas and baggage on self-transfer routes and disclose the risk.
-- **Follow cheaper leads.** A signal cheaper than the current best deserves a follow-up query that turns it into a quote or rules it out. Put the lead's observation id in `query.follows_up: [...]`; once that query has a result, the lead stops appearing, and your `query_result.reason` (e.g. "price not reproducible at selection") is kept.
-- **Cross-check sources.** If every quote came from one seller, check another.
+- **Follow cheaper leads.** Use `query.follows_up` only for the observation IDs you actually checked. A `completed` or `no_result` outcome closes the named leads. Explain what you established in `query_result.reason`. A failed attempt or another search with matching dates leaves the lead open.
 
 Stop when user limits are reached or remaining directions are unlikely to pay off; `stop --reason` with what was left unsearched. Stopping never claims a global optimum.
 
@@ -121,7 +138,7 @@ Never multiply a per-person headline yourself or split a joint fare into invente
 
 ## 6. Deliver and answer
 
-`deliver` returns `entries` (ranked, meeting all checked requirements), `alternatives` (with failed or unknown checks listed), `signals` (leads) and the latest feedback. Long lists are trimmed to the most useful 10 (components by km per currency for loops, newest leads first) with `not_shown` counts; `--view full` returns everything. `--view matrix` groups by date without inventing unsearched cells. Parallel `record` calls on one Run queue for up to 10 seconds instead of failing.
+Read `deliver` under `result`, including `result.entries` (ranked), `result.alternatives` (failed or unknown checks), `result.signals` (leads) and `result.research_feedback`. Compact lists of alternatives, components and signals show up to 10 items with `not_shown` counts. Long signal lists prioritize up to three distinct pending journey prices with usable FX, then recent findings. Verify any missing costs. Loop components favor km per currency. `--view full` keeps every record and includes the top-level `session`. `--view matrix` groups by observed date. Parallel `record` calls queue for up to 10 seconds.
 
 Answer from `deliver`, not from browser memory:
 

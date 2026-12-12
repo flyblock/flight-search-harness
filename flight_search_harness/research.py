@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .findings import normalize_observation
+from .findings import normalize_observation, resolve_market
 from .search_request import normalize_request
 
 
@@ -34,9 +34,13 @@ def now() -> str:
 
 
 def read_json(path: str | Path) -> Any:
+    return parse_json(Path(path).read_text(encoding="utf-8-sig"))
+
+
+def parse_json(text: str) -> Any:
     def invalid_constant(value: str):
         raise ValueError(f"JSON contains a non-finite number: {value}")
-    return json.loads(Path(path).read_text(encoding="utf-8-sig"), parse_constant=invalid_constant)
+    return json.loads(text, parse_constant=invalid_constant)
 
 
 def canonical(value: Any) -> str:
@@ -251,7 +255,29 @@ class ResearchStore:
                     "query_warnings": warnings,
                     "research_feedback": research_feedback(state, evaluation_at=now())}
 
-    def record(self, run_id: str, submission: dict[str, Any]) -> dict[str, Any]:
+    def record(self, run_id: str, submission: dict | list[dict]) -> dict[str, Any]:
+        """Accept one record or an ordered batch under the same Run lock."""
+        from .exploration import research_feedback, settle_challenges
+        batch = isinstance(submission, list)
+        items = submission if batch else [submission]
+        if not items:
+            raise ValueError("record batch must be nonempty")
+        with self.locked(run_id):
+            state = self.load(run_id)
+            records = []
+            for item in items:
+                if records:
+                    # Freeze earlier challenge outcomes before a later refresh.
+                    settle_challenges(state, now())
+                records.append(self._record(state, item))
+            self.save(state)
+            focus = [i for r in records for i in [*r["saved"], *r["duplicates"]]]
+            result = ({"kind": "batch_recorded", "run_id": run_id, "records": records,
+                       "research": state["research"]} if batch else records[0])
+            result["research_feedback"] = research_feedback(state, evaluation_at=now(), focus_ids=focus)
+            return result
+
+    def _record(self, state: dict, submission: dict) -> dict:
         if not isinstance(submission, dict):
             raise ValueError("record input must be an object")
         observations = submission.get("observations", [])
@@ -259,77 +285,79 @@ class ResearchStore:
             raise ValueError("observations must be an array")
         if not observations and not submission.get("query_result"):
             raise ValueError("record requires observations or a query_result")
-        with self.locked(run_id):
-            state = self.load(run_id)
-            query_id = submission.get("query_id")
-            query = next((q for q in state["queries"] if q["query_id"] == query_id), None)
-            result = submission.get("query_result")
-            query_errors = []
-            query_warnings = []
-            if "query" in submission:
-                if query_id is not None:
-                    query_errors.append("Supply query or query_id, not both; observations saved without association")
-                    query = None
-                else:
-                    try:
-                        query, _, query_warnings = self._register_query(
-                            state, submission["query"], submission.get("retry_reason"), observed=True)
-                        query_id = query["query_id"]
-                    except (ValueError, TypeError) as exc:
-                        query_errors.append(str(exc) + "; observations saved without association")
-            if query_id is not None and query is None:
-                query_errors.append("query_id does not belong to this Run; observations saved without association")
-            if result is not None:
-                if query is None and "query" not in submission and query_id is None:
-                    query_warnings.append("Ignored query_result without a query association.")
-                    result = None
-                elif query is None or not isinstance(result, dict):
-                    query_errors.append("query_result requires an object and this Run's query_id")
-                elif not isinstance(result.get("status"), str) or result["status"] not in {"completed", "no_result", "unsupported", "failed"}:
-                    query_errors.append("query_result has an unsupported status")
-                elif not str(result.get("reason", "")).strip():
-                    query_errors.append("query_result.reason must describe actual coverage or failure")
-                elif result["status"] == "no_result" and not observations and not query["observation_ids"]:
-                    query_errors.append("no_result requires a saved source observation; technical failure is unsupported or failed")
-            saved, duplicates = [], []
-            existing = {item["observation_id"]: item for item in state["observations"]}
-            for raw in observations:
-                normalized = normalize_observation(raw, received_at=now())
-                identifier = normalized["observation_id"]
-                old = existing.get(identifier)
-                if old is not None:
-                    if canonical(old["raw"]) == canonical(raw) and old.get("source_context") is None:
-                        duplicates.append(identifier)
-                        continue
-                    # Preserve the new source record instead of overwriting an old identity.
-                    normalized["reported_observation_id"] = identifier
-                    identifier = f"{identifier}-{fingerprint({'raw': raw, 'source_context': None})}"
-                    normalized["observation_id"] = identifier
-                    if identifier in existing:
-                        duplicates.append(identifier)
-                        continue
-                normalized["request_revision"] = state["requests"][-1]["revision"]
-                normalized["query_id"] = query_id if query is not None else None
-                state["observations"].append(normalized)
-                existing[identifier] = normalized
-                saved.append(identifier)
-            if query is not None:
-                query["observation_ids"] = list(dict.fromkeys([*query["observation_ids"], *saved, *duplicates]))
-                for identifier in [*saved, *duplicates]:
-                    if existing[identifier].get("query_id") is None:
-                        existing[identifier]["query_id"] = query["query_id"]
-                if result is not None and not query_errors:
-                    query.update(status=result["status"], reason=result["reason"], finished_at=now())
-            from .exploration import research_feedback
-            self.save(state)
-            return {
-                "kind": "findings_recorded", "run_id": run_id, "saved": saved, "duplicates": duplicates,
-                "admissions": [{"observation_id": identifier, **existing[identifier]["admission"]} for identifier in [*saved, *duplicates]],
-                "research": state["research"], "query_errors": query_errors,
-                "query": copy.deepcopy(query), "query_warnings": query_warnings,
-                "unlinked_observation_ids": [identifier for identifier in [*saved, *duplicates] if existing[identifier].get("query_id") is None],
-                "research_feedback": research_feedback(state, evaluation_at=now(), focus_ids=[*saved, *duplicates]),
-            }
+        query_id = submission.get("query_id")
+        query = next((q for q in state["queries"] if q["query_id"] == query_id), None)
+        result = submission.get("query_result")
+        query_errors = []
+        query_warnings = []
+        if "query" in submission:
+            if query_id is not None:
+                query_errors.append("Supply query or query_id, not both; observations saved without association")
+                query = None
+            else:
+                try:
+                    query, _, query_warnings = self._register_query(
+                        state, submission["query"], submission.get("retry_reason"), observed=True)
+                    query_id = query["query_id"]
+                except (ValueError, TypeError) as exc:
+                    query_errors.append(str(exc) + "; observations saved without association")
+        if query_id is not None and query is None:
+            query_errors.append("query_id does not belong to this Run; observations saved without association")
+        if result is not None:
+            if query is None and "query" not in submission and query_id is None:
+                query_warnings.append("Ignored query_result without a query association.")
+                result = None
+            elif query is None or not isinstance(result, dict):
+                query_errors.append("query_result requires an object and this Run's query_id")
+            elif not isinstance(result.get("status"), str) or result["status"] not in {"completed", "no_result", "unsupported", "failed"}:
+                query_errors.append("query_result has an unsupported status")
+            elif not str(result.get("reason", "")).strip():
+                query_errors.append("query_result.reason must describe actual coverage or failure")
+            elif result["status"] == "no_result" and not observations and not query["observation_ids"]:
+                query_errors.append("no_result requires a saved source observation; technical failure is unsupported or failed")
+        saved, duplicates = [], []
+        existing = {item["observation_id"]: item for item in state["observations"]}
+        scopes = {q["query_id"]: q["query"]["scope"] for q in state["queries"]}
+        for raw in observations:
+            normalized = normalize_observation(raw, received_at=now())
+            identifier = normalized["observation_id"]
+            old = existing.get(identifier)
+            if old is not None:
+                # Identical captures can belong to distinct sales markets named only in the Query.
+                def markets(scope):
+                    return [(resolve_market(raw, offer, scope)["market"] or "").casefold()
+                            for offer in normalized["offers"] or [{}]]
+                context = markets(query["query"]["scope"]) if query else []
+                same_market = not query or not old.get("query_id") or context == markets(scopes.get(old["query_id"], {}))
+                if same_market and canonical(old["raw"]) == canonical(raw) and old.get("source_context") is None:
+                    duplicates.append(identifier)
+                    continue
+                # Preserve the new source record instead of overwriting an old identity.
+                normalized["reported_observation_id"] = identifier
+                identifier = f"{identifier}-{fingerprint({'raw': raw, 'source_context': context if any(context) else None})}"
+                normalized["observation_id"] = identifier
+                if identifier in existing:
+                    duplicates.append(identifier)
+                    continue
+            normalized["request_revision"] = state["requests"][-1]["revision"]
+            normalized["query_id"] = query_id if query is not None else None
+            state["observations"].append(normalized)
+            existing[identifier] = normalized
+            saved.append(identifier)
+        if query is not None:
+            query["observation_ids"] = list(dict.fromkeys([*query["observation_ids"], *saved, *duplicates]))
+            for identifier in [*saved, *duplicates]:
+                if existing[identifier].get("query_id") is None:
+                    existing[identifier]["query_id"] = query["query_id"]
+            if result is not None and not query_errors:
+                query.update(status=result["status"], reason=result["reason"], finished_at=now())
+        return {
+            "kind": "findings_recorded", "run_id": state["run_id"], "saved": saved, "duplicates": duplicates,
+            "admissions": [{"observation_id": identifier, **existing[identifier]["admission"]} for identifier in [*saved, *duplicates]],
+            "research": state["research"], "query_errors": query_errors,
+            "query": copy.deepcopy(query), "query_warnings": query_warnings,
+            "unlinked_observation_ids": [identifier for identifier in [*saved, *duplicates] if existing[identifier].get("query_id") is None],
+        }
 
     def combine(self, run_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         from .comparison import candidate_id

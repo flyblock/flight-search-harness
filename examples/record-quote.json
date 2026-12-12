@@ -13,7 +13,10 @@
       "outbound_date": "REPLACE_WITH_OUTBOUND_LOCAL_DATE",
       "return_date": "REPLACE_WITH_RETURN_LOCAL_DATE",
       "adult_count": "REPLACE_WITH_ACTUAL_ADULT_COUNT_NUMBER",
-      "fare_conditions": "REPLACE_WITH_ACTUAL_FILTERS_AND_MARKET"
+      "fare_conditions": "REPLACE_WITH_ACTUAL_FILTERS",
+      "market": "REPLACE_WITH_REQUESTED_MARKET_OR_REMOVE_FIELD",
+      "display_currency": "REPLACE_WITH_REQUESTED_CURRENCY_OR_REMOVE_FIELD",
+      "page_type": "REPLACE_WITH_ACTUAL_PAGE_TYPE_OR_REMOVE_FIELD"
     }
   },
   "observations": [
@@ -119,7 +122,8 @@
           "checked_bag_count": "REPLACE_WITH_OBSERVED_CHECKED_BAG_COUNT_NUMBER_OR_REMOVE_FIELD",
           "restrictions": [
             "REPLACE_WITH_OBSERVED_FARE_RESTRICTIONS"
-          ]
+          ],
+          "market": "REPLACE_WITH_EFFECTIVE_MARKET_OR_REMOVE_FIELD"
         }
       ]
     }

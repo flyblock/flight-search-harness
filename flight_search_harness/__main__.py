@@ -4,7 +4,7 @@ import argparse
 import json
 import re
 import sys
-from .research import ResearchStore, read_json, now
+from .research import ResearchStore, read_json, parse_json, now
 from .suite_layout import SuiteLayout
 
 
@@ -29,7 +29,7 @@ def _itinerary(entry):
 
 def _candidate(entry, observations):
     tickets = []
-    for ref in entry["offer_refs"]:
+    for ref, price in zip(entry["offer_refs"], entry["prices"]):
         observation = observations.get(ref["observation_id"], {})
         offer = next((o for o in observation.get("offers", []) if o["offer_id"] == ref["offer_id"]), {})
         ticket = {k: v for k, v in offer.items() if k in {
@@ -38,6 +38,7 @@ def _candidate(entry, observations):
             "cabin", "fare_brand", "fare_basis", "fare_type", "price_type", "mandatory_baggage_cost", "price_includes_mandatory_baggage",
             "requires_accommodation", "required_accommodation_cost", "price_includes_required_accommodation", "mandatory_costs_complete"} and v not in (None, [], {})}
         ticket.update(provider=observation.get("source", {}).get("provider"), captured_at=observation.get("captured_at"))
+        ticket.update({k: price[k] for k in ("market", "market_source") if k in price})
         ticket.setdefault("verification_stage", "unknown")
         tickets.append(ticket)
     checks = [r for r in entry["requirements"] if r["status"] != "satisfied"]
@@ -110,6 +111,32 @@ def _feedback(feedback, entries, *, delivered=False):
     return result
 
 
+def _receipt(value):
+    compact = {k: v for k, v in value.items() if k in {"saved", "duplicates", "query_errors", "query_warnings", "unlinked_observation_ids"} and v}
+    if value.get("admissions"):
+        compact["admissions"] = [{k: v for k, v in a.items() if v != []} for a in value["admissions"]]
+    if value.get("query"):
+        compact["query"] = {k: v for k, v in value["query"].items() if k in {"query_id", "status", "reason", "registration_warnings"}}
+    return compact
+
+
+def _compact_signals(signals, state, projection, observations):
+    from .exploration import lead_key, priority_signals
+    latest = signals[::-1]
+    if len(signals) <= COMPACT_LIST:
+        return latest
+    by_id = {s["observation_id"]: s for s in signals}
+    preferred = [by_id[i] for _, i, _ in priority_signals(state, projection, observations)]
+    selected = {}
+    for signal in preferred + latest:
+        scope = signal.get("scope")
+        key = lead_key(signal["observation_id"], scope if isinstance(scope, dict) else {})
+        selected.setdefault(key, signal)
+        if len(selected) == COMPACT_LIST:
+            break
+    return list(selected.values())
+
+
 def compact_response(value, state):
     """Project CLI decisions without changing the complete Store/API records."""
     from .comparison import evaluate_session
@@ -155,10 +182,10 @@ def compact_response(value, state):
             compact["components"].sort(key=usefulness)
         hidden = {}
         for key, keep in (("alternatives", COMPACT_LIST), ("components", COMPACT_LIST), ("signals", COMPACT_LIST)):
-            items = compact[key] if key != "signals" else compact[key][::-1]
-            if len(items) > keep:
-                hidden[key] = len(items) - keep
-            compact[key] = items[:keep]
+            items = compact[key]
+            compact[key] = _compact_signals(items, state, projection, observations) if key == "signals" else items[:keep]
+            if len(items) > len(compact[key]):
+                hidden[key] = len(items) - len(compact[key])
         if len(compact.get("unlinked_observation_ids", [])) > COMPACT_LIST:
             hidden["unlinked_observation_ids"] = len(compact["unlinked_observation_ids"]) - COMPACT_LIST
             compact["unlinked_observation_ids"] = compact["unlinked_observation_ids"][:COMPACT_LIST]
@@ -166,11 +193,10 @@ def compact_response(value, state):
             compact["not_shown"] = {**hidden, "how": "deliver --view full"}
         value = {"kind": value["kind"], "result": compact}
     else:
-        compact = {k: v for k, v in value.items() if k in {"kind", "run_id", "request_revision", "research", "observation_count", "query_count", "candidate_id", "repeat_requires_reason", "saved", "duplicates", "query_errors", "query_warnings", "unlinked_observation_ids"} and v not in (None, [], {})}
-        if value.get("admissions"):
-            compact["admissions"] = [{k: v for k, v in a.items() if v != []} for a in value["admissions"]]
-        if value.get("query"):
-            compact["query"] = {k: v for k, v in value["query"].items() if k in {"query_id", "status", "reason", "registration_warnings"}}
+        compact = {k: v for k, v in value.items() if k in {"kind", "run_id", "request_revision", "research", "observation_count", "query_count", "candidate_id", "repeat_requires_reason"} and v not in (None, [], {})}
+        compact.update(_receipt(value))
+        if "records" in value:
+            compact["records"] = [_receipt(record) for record in value["records"]]
         if value.get("assessment"):
             compact["assessment"] = {k: value["assessment"][k] for k in ("candidate_id", "requirement_id", "status", "request_revision")}
         if "queries" in value:
@@ -200,7 +226,7 @@ def build_parser():
         if name != "deliver":
             command.add_argument("--verbose", action="store_true", help="Return complete records")
         if name in {"record", "combine", "assess"}:
-            command.add_argument("--input", required=True)
+            command.add_argument("--input", required=True, help="Record object or array (file or - for stdin)" if name == "record" else "JSON file")
         if name == "revise":
             command.add_argument("--request", required=True)
         if name == "stop":
@@ -230,7 +256,8 @@ def main(argv=None):
         elif command == "query":
             value = store.query(args.run_id, read_json(args.query), args.retry_reason)
         elif command in {"record", "combine", "assess"}:
-            value = getattr(store, command)(args.run_id, read_json(args.input))
+            data = parse_json(sys.stdin.buffer.read().decode("utf-8-sig")) if command == "record" and args.input == "-" else read_json(args.input)
+            value = getattr(store, command)(args.run_id, data)
         elif command == "deliver":
             view = "ranked" if args.view in {"ticket-quotes", "presentation"} else args.view
             value = store.deliver(args.run_id, view, args.limit)
